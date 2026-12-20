@@ -99,6 +99,8 @@ public class MainActivity extends AppCompatActivity {
     private final Runnable connectRetry = this::tryConnect;
     FrameLayout frm;
     TouchInputHandler mInputHandler;
+    private LorieView mLorieView;
+    private TvPresentationController mTvController;
     protected ICmdEntryInterface service = null;
     public TermuxX11ExtraKeys mExtraKeys;
     private DisplayManager displayManager;
@@ -331,6 +333,7 @@ public class MainActivity extends AppCompatActivity {
         findViewById(R.id.displays_button).setOnClickListener((l) -> showDisplaysDialog());
 
         LorieView lorieView = findViewById(R.id.lorieView);
+        mLorieView = lorieView;
         View lorieParent = (View) lorieView.getParent();
 
         mInputHandler = new TouchInputHandler(this, new InputEventSender(this, lorieView));
@@ -364,6 +367,8 @@ public class MainActivity extends AppCompatActivity {
                 mInputHandler.handleInputTransformChanged(screenWidth, screenHeight, inputTransform));
 
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        mTvController = new TvPresentationController(this, displayManager, mLorieView, (android.view.ViewGroup) lorieParent);
+        frm.post(() -> mTvController.start());
         orientationListener = new OrientationEventListener(this) {
             @Override public void onOrientationChanged(int orientation) {
                 setTerminalToolbarViewLayout();
@@ -423,6 +428,8 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
+        if (mTvController != null)
+            mTvController.stop();
         if (mInputHandler != null)
             mInputHandler.onDestroy();
         instances.values().removeIf(ref -> ref.get() == this);
@@ -901,7 +908,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     public LorieView getLorieView() {
-        return findViewById(R.id.lorieView);
+        return mLorieView != null ? mLorieView : findViewById(R.id.lorieView);
     }
 
     public ViewPager getTerminalToolbarViewPager() {
