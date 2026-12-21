@@ -344,6 +344,7 @@ public class LorieView extends FrameLayout implements InputStub {
 
     private final HoleSurfaceView pictureView = new HoleSurfaceView(getContext());
     private final HoleSurfaceView cursorView = new HoleSurfaceView(getContext());
+    private volatile boolean presentationMode = false;
     private final int[] cursorState = new int[6];
     private final Choreographer.FrameCallback cursorPlacer = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
@@ -372,7 +373,7 @@ public class LorieView extends FrameLayout implements InputStub {
         @Override public void surfaceCreated(@NonNull SurfaceHolder holder) {}
 
         @Override public void surfaceChanged(@NonNull SurfaceHolder holder, int f, int width, int height) {
-            activity.cursorWindowChanged(holder.getSurface());
+            activity.cursorWindowChanged(presentationMode ? null : holder.getSurface());
         }
 
         @Override public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
@@ -442,7 +443,7 @@ public class LorieView extends FrameLayout implements InputStub {
         Surface surface = pictureView.getHolder().getSurface();
         Surface cursorSurface = cursorView.getHolder().getSurface();
         activity.windowChanged(surface != null && surface.isValid() ? surface : null);
-        activity.cursorWindowChanged(cursorSurface != null && cursorSurface.isValid() ? cursorSurface : null);
+        activity.cursorWindowChanged(!presentationMode && cursorSurface != null && cursorSurface.isValid() ? cursorSurface : null);
         updateViewport();
     }
 
@@ -464,11 +465,13 @@ public class LorieView extends FrameLayout implements InputStub {
     }
 
     public void prepareForPresentation() {
+        presentationMode = true;
         cursorView.setVisibility(GONE);
         activity.cursorWindowChanged(null);
     }
 
     public void restoreForPhone() {
+        presentationMode = false;
         cursorView.setVisibility(VISIBLE);
         cursorView.setZOrderOnTop(false);
         cursorView.setZOrderMediaOverlay(true);

@@ -824,6 +824,8 @@ void Renderer::computePan(float cursorX, float cursorY, float sourceWidth, float
 }
 
 bool Renderer::cursorNeedsRedraw() const {
+    if (!cursorControl && !cursorQueue)
+        return true;
     float left, top;
     if (drawnSourceWidth <= 0.f || drawnSourceHeight <= 0.f)
         return true;
