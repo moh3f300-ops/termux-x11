@@ -470,6 +470,11 @@ public class LorieView extends FrameLayout implements InputStub {
         activity.cursorWindowChanged(null);
     }
 
+    public boolean getCursorMetrics(int[] out) {
+        if (mNativeContext == 0 || out == null || out.length < 6) return false;
+        return getCursorState(mNativeContext, out);
+    }
+
     public void restoreForPhone() {
         presentationMode = false;
         cursorView.setVisibility(VISIBLE);

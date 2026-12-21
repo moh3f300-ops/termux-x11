@@ -113,6 +113,37 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
     private NovaKeyboardBar keyboardBar;
     private String latestTvStatus = "جاري البحث عن AnyCast...";
 
+    private Button edgeGrabBtn;
+    private boolean edgeLocked = false;
+    private boolean edgeGraceActive = false;
+    private final int[] edgeCursorMetrics = new int[6];
+    private final Runnable edgeGraceHideTask = () -> {
+        edgeGraceActive = false;
+        updateEdgeGrabUi(false);
+    };
+    private final Runnable edgePollTask = new Runnable() {
+        @Override public void run() {
+            if (!isAttachedToTv()) return;
+            if (lorieView.getCursorMetrics(edgeCursorMetrics)) {
+                int xhot = edgeCursorMetrics[2];
+                int yhot = edgeCursorMetrics[3];
+                int cw = edgeCursorMetrics[4];
+                int ch = edgeCursorMetrics[5];
+                // Resize / edge cursors (double-arrow, diagonal, fleur) have centered hotspot (xhot>=5 && yhot>=5)
+                boolean isEdge = cw >= 14 && ch >= 14 && cw <= 96 && ch <= 96 && xhot >= 5 && yhot >= 5;
+                if (isEdge) {
+                    edgeGraceActive = true;
+                    handler.removeCallbacks(edgeGraceHideTask);
+                    updateEdgeGrabUi(true);
+                } else if (!edgeLocked && edgeGraceActive) {
+                    handler.removeCallbacks(edgeGraceHideTask);
+                    handler.postDelayed(edgeGraceHideTask, 1400L);
+                }
+            }
+            handler.postDelayed(this, 120);
+        }
+    };
+
     private final Runnable tempPollTask = new Runnable() {
         @Override public void run() {
             updateTemperatureBadge();
@@ -167,7 +198,12 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
             tiltCalibrated = false;
             updateAirMouseListener();
             handler.removeCallbacks(tempPollTask);
+        handler.removeCallbacks(edgePollTask);
+        handler.removeCallbacks(edgeGraceHideTask);
+        if (edgeLocked) setEdgeLocked(false);
             handler.post(tempPollTask);
+            handler.removeCallbacks(edgePollTask);
+            handler.post(edgePollTask);
         } else {
             checkDisplays();
         }
@@ -381,6 +417,40 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
         }
     }
 
+    public boolean isEdgeLocked() {
+        return edgeLocked;
+    }
+
+    public void setEdgeLocked(boolean locked) {
+        if (edgeLocked == locked) return;
+        edgeLocked = locked;
+        setLeftButton(locked);
+        updateEdgeGrabUi(locked || edgeGraceActive);
+    }
+
+    public void toggleEdgeLock() {
+        setEdgeLocked(!edgeLocked);
+    }
+
+    private void updateEdgeGrabUi(boolean available) {
+        if (edgeGrabBtn != null) {
+            if (edgeLocked) {
+                edgeGrabBtn.setVisibility(View.VISIBLE);
+                edgeGrabBtn.setText("🔓  تحرير النافذة (مثبّت)");
+                edgeGrabBtn.setBackground(roundRect("#991B1B", "#F87171", 22, 2));
+            } else if (available) {
+                edgeGrabBtn.setVisibility(View.VISIBLE);
+                edgeGrabBtn.setText("⤢  تثبيت حافة النافذة");
+                edgeGrabBtn.setBackground(roundRect("#065F46", "#34D399", 22, 2));
+            } else {
+                edgeGrabBtn.setVisibility(View.GONE);
+            }
+        }
+        if (mainTouchpad != null && !dimMode) {
+            mainTouchpad.setBackground(roundRect("#0F172A", edgeLocked ? "#F59E0B" : "#1E293B", 18, edgeLocked ? 3 : 2));
+        }
+    }
+
     public void setLeftButton(boolean down) {
         lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, down, true);
     }
@@ -567,7 +637,10 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
         toolRow.addView(makeKeycapBtn("Alt+Tab", "#A78BFA", v -> sendAltTab()), weightLp(1.25f, 5));
         toolRow.addView(makeKeycapBtn("F11", "#FBBF24", v -> sendKeyTap(KEY_F11)), weightLp(0.85f, 5));
         toolRow.addView(makeKeycapBtn("Enter", "#60A5FA", v -> sendKeyTap(NovaKeyboardBar.KEY_ENTER)), weightLp(1.05f, 5));
-        toolRow.addView(makeKeycapBtn("Esc", "#F87171", v -> sendKeyTap(NovaKeyboardBar.KEY_ESC)), weightLp(0.85f, 0));
+        toolRow.addView(makeKeycapBtn("Esc", "#F87171", v -> {
+            if (isEdgeLocked()) setEdgeLocked(false);
+            else sendKeyTap(NovaKeyboardBar.KEY_ESC);
+        }), weightLp(0.85f, 0));
 
         // Live-Synced Keyboard Bar
         keyboardBar = new NovaKeyboardBar(activity, new NovaKeyboardBar.HostCallback() {
@@ -611,6 +684,25 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
         abLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         abLp.topMargin = dp(10);
         trackpadWrapper.addView(airBadge, abLp);
+
+        edgeGrabBtn = new Button(activity);
+        edgeGrabBtn.setAllCaps(false);
+        edgeGrabBtn.setText("⤢  تثبيت حافة النافذة");
+        edgeGrabBtn.setTextColor(Color.WHITE);
+        edgeGrabBtn.setTextSize(14);
+        edgeGrabBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        edgeGrabBtn.setBackground(roundRect("#065F46", "#34D399", 22, 2));
+        edgeGrabBtn.setPadding(dp(20), dp(8), dp(20), dp(8));
+        edgeGrabBtn.setVisibility(View.GONE);
+        edgeGrabBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            toggleEdgeLock();
+        });
+        FrameLayout.LayoutParams egLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(44));
+        egLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        egLp.bottomMargin = dp(14);
+        trackpadWrapper.addView(edgeGrabBtn, egLp);
 
         // 4. Bottom 4 Directional Buttons (Vector Icons)
         LinearLayout row3 = new LinearLayout(activity);
@@ -1034,6 +1126,11 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
                     float dx = (ev.getX() - lastX) * mouseSpeed;
                     float dy = (ev.getY() - lastY) * mouseSpeed;
                     lastX = ev.getX(); lastY = ev.getY();
+                    if (isEdgeLocked()) {
+                        moved = true;
+                        moveMouseRelative(dx, dy);
+                        return true;
+                    }
                     float threshold = maybeTapDrag ? dp(4) : dp(8);
                     if (!moved) {
                         if (Math.hypot(ev.getX() - downX, ev.getY() - downY) > threshold) {
@@ -1047,6 +1144,11 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
                 }
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (isEdgeLocked()) {
+                    maybeTapDrag = false;
+                    twoFinger = false;
+                    return true;
+                }
                 if (touchDragging) {
                     stopDrag(); lastTapTime = 0;
                 } else {
