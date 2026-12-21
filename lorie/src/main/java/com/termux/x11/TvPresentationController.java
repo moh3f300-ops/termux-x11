@@ -20,6 +20,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 public class TvPresentationController {
     private final Activity activity;
@@ -38,7 +39,7 @@ public class TvPresentationController {
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { updateDisplayState(); }
         @Override public void onDisplayRemoved(int displayId) { updateDisplayState(); }
-        @Override public void onDisplayChanged(int displayId) { }
+        @Override public void onDisplayChanged(int displayId) { updateDisplayState(); }
     };
 
     public TvPresentationController(Activity activity, DisplayManager displayManager, LorieView lorieView, ViewGroup originalParent) {
@@ -54,6 +55,7 @@ public class TvPresentationController {
         started = true;
         displayManager.registerDisplayListener(displayListener, mainHandler);
         updateDisplayState();
+        mainHandler.postDelayed(this::updateDisplayState, 1500);
     }
 
     public void stop() {
@@ -70,10 +72,26 @@ public class TvPresentationController {
         return tvPresentation != null && tvPresentation.isShowing();
     }
 
+    private Display findExternalDisplay() {
+        if (displayManager == null) return null;
+        Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        if (pres != null && pres.length > 0) {
+            return pres[0];
+        }
+        Display[] all = displayManager.getDisplays();
+        if (all != null) {
+            for (Display d : all) {
+                if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY) {
+                    return d;
+                }
+            }
+        }
+        return null;
+    }
+
     public void updateDisplayState() {
         if (displayManager == null || activity.isFinishing()) return;
-        Display[] displays = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
-        Display tvDisplay = (displays != null && displays.length > 0) ? displays[0] : null;
+        Display tvDisplay = findExternalDisplay();
 
         if (tvDisplay != null && !userForcedPhone) {
             if (tvPresentation != null && tvPresentation.getDisplay().getDisplayId() == tvDisplay.getDisplayId() && tvPresentation.isShowing()) {
@@ -94,7 +112,9 @@ public class TvPresentationController {
             tvPresentation = new TvPresentation(activity, tvDisplay, lorieView);
             tvPresentation.show();
             showPhoneTouchpadOverlay(true);
+            Toast.makeText(activity, "📺 تم الاتصال بالتلفاز: " + tvDisplay.getName(), Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
+            Toast.makeText(activity, "تعذر فتح شاشة التلفاز: " + t.getMessage(), Toast.LENGTH_LONG).show();
             detachFromTv(false);
         }
     }
@@ -238,6 +258,9 @@ public class TvPresentationController {
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             requestWindowFeature(Window.FEATURE_NO_TITLE);
+            if (getWindow() != null) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
             root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);
             setContentView(root);
