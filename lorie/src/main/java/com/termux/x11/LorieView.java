@@ -468,11 +468,6 @@ public class LorieView extends FrameLayout implements InputStub {
         cursorView.setTranslationX(Math.round(inputViewport.left + (cursorState[0] - cursorState[2] - inputSourceLeft) * scaleX));
         cursorView.setTranslationY(Math.round(inputViewport.top + (cursorState[1] - cursorState[3] - inputSourceTop) * scaleY));
     }
-        Choreographer.getInstance().removeFrameCallback(cursorPlacer);
-        Choreographer.getInstance().postFrameCallback(cursorPlacer);
-        placeCursor();
-    }
-
 
     private boolean tvCursorMode = false;
     private TvCursorOverlay tvCursorView = null;
