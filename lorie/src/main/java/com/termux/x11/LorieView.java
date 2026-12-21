@@ -451,12 +451,6 @@ public class LorieView extends FrameLayout implements InputStub {
             return;
 
         float scaleX = inputViewport.width() / inputSourceWidth, scaleY = inputViewport.height() / inputSourceHeight;
-        if (tvCursorMode && tvCursorView != null) {
-            if (tvCursorView.getVisibility() != VISIBLE) tvCursorView.setVisibility(VISIBLE);
-            tvCursorView.setTranslationX(Math.round(inputViewport.left + (cursorState[0] - inputSourceLeft) * scaleX));
-            tvCursorView.setTranslationY(Math.round(inputViewport.top + (cursorState[1] - inputSourceTop) * scaleY));
-            return;
-        }
         int w = Math.max(32, (Math.round(cursorState[4] * scaleX) + 31) / 32 * 32);
         int h = Math.max(32, (Math.round(cursorState[5] * scaleY) + 31) / 32 * 32);
         ViewGroup.LayoutParams params = cursorView.getLayoutParams();
@@ -469,80 +463,15 @@ public class LorieView extends FrameLayout implements InputStub {
         cursorView.setTranslationY(Math.round(inputViewport.top + (cursorState[1] - cursorState[3] - inputSourceTop) * scaleY));
     }
 
-    private boolean tvCursorMode = false;
-    private TvCursorOverlay tvCursorView = null;
-
-    private static final class TvCursorOverlay extends android.view.View {
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path arrowPath = new Path();
-
-        TvCursorOverlay(Context ctx) {
-            super(ctx);
-            fillPaint.setColor(Color.WHITE);
-            fillPaint.setStyle(Paint.Style.FILL);
-            strokePaint.setColor(Color.BLACK);
-            strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeWidth(2.6f);
-            strokePaint.setStrokeJoin(Paint.Join.ROUND);
-
-            arrowPath.moveTo(1f, 1f);
-            arrowPath.lineTo(1f, 29f);
-            arrowPath.lineTo(8.5f, 22f);
-            arrowPath.lineTo(14f, 34f);
-            arrowPath.lineTo(18.5f, 32f);
-            arrowPath.lineTo(13f, 20f);
-            arrowPath.lineTo(23f, 20f);
-            arrowPath.close();
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            canvas.drawPath(arrowPath, fillPaint);
-            canvas.drawPath(arrowPath, strokePaint);
-        }
-    }
-
     public void prepareForPresentation() {
-        tvCursorMode = true;
         cursorView.setVisibility(GONE);
         activity.cursorWindowChanged(null);
-        if (tvCursorView == null) {
-            tvCursorView = new TvCursorOverlay(getContext());
-        }
-        if (tvCursorView.getParent() == null) {
-            addView(tvCursorView, new LayoutParams(48, 48));
-        }
-        tvCursorView.setVisibility(VISIBLE);
-        tvCursorView.bringToFront();
     }
 
     public void restoreForPhone() {
-        tvCursorMode = false;
-        if (tvCursorView != null) {
-            tvCursorView.setVisibility(GONE);
-        }
         cursorView.setVisibility(VISIBLE);
         cursorView.setZOrderOnTop(false);
         cursorView.setZOrderMediaOverlay(true);
-    }
-
-    public void refreshCursorSurface() {
-        if (tvCursorMode) {
-            cursorView.setVisibility(GONE);
-            activity.cursorWindowChanged(null);
-            if (tvCursorView != null) {
-                tvCursorView.setVisibility(VISIBLE);
-                tvCursorView.bringToFront();
-            }
-        } else {
-            Surface s = cursorView.getHolder().getSurface();
-            if (s != null && s.isValid()) {
-                activity.cursorWindowChanged(s);
-            }
-        }
-        Choreographer.getInstance().removeFrameCallback(cursorPlacer);
-        Choreographer.getInstance().postFrameCallback(cursorPlacer);
-        placeCursor();
     }
 
     public void triggerCallback() {

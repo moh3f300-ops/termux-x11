@@ -753,11 +753,13 @@ bool Renderer::drawCursorImage(int w, int h) {
 }
 
 void Renderer::updateCursor() {
-    cursor.moved = FALSE;
     if (!cursorControl && !cursorQueue) {
-        cursor.updated = FALSE;
+        if (cursor.visible && (cursor.moved || cursor.updated)) {
+            drawRequested = TRUE;
+        }
         return;
     }
+    cursor.moved = FALSE;
 
     bool visible = cursor.visible && shared->cursor.width && shared->cursor.height;
     int w = visible ? (int) lroundf((float) shared->cursor.width * drawnScaleX) : 0;
@@ -963,6 +965,28 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         waitForFence(egl_display, fence, 0);
     waitForNextFrame = true;
     pthread_mutex_unlock(&lock);
+
+    if (!cursorControl && !cursorQueue && cursor.visible && shared->cursor.width && shared->cursor.height) {
+        if (cursor.updated) {
+            pthread_mutex_lock(&cursor.lock);
+            cursor.updated = false;
+            bindTexture(cursorTexture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei) shared->cursor.width, (GLsizei) shared->cursor.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, cursor.bits);
+            pthread_mutex_unlock(&cursor.lock);
+        }
+        float cx = (float) shared->cursor.x - (float) shared->cursor.xhot - sourceLeft;
+        float cy = (float) shared->cursor.y - (float) shared->cursor.yhot - sourceTop;
+        float x0 = (cx / logicalSourceWidth) * 2.f - 1.f;
+        float y0 = (cy / logicalSourceHeight) * 2.f - 1.f;
+        float x1 = ((cx + (float) shared->cursor.width) / logicalSourceWidth) * 2.f - 1.f;
+        float y1 = ((cy + (float) shared->cursor.height) / logicalSourceHeight) * 2.f - 1.f;
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        bindTexture(cursorTexture);
+        drawRegion(0, x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, false);
+        glDisable(GL_BLEND);
+        cursor.moved = FALSE;
+    }
 
     if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)
         printEglError("Failed to swap buffers", __LINE__);

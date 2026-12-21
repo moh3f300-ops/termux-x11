@@ -1,32 +1,48 @@
 package com.termux.x11;
 
+import android.app.AlertDialog;
 import android.app.Presentation;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.Editable;
-import android.text.InputType;
-import android.text.TextWatcher;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
-import android.widget.EditText;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -34,20 +50,24 @@ import com.termux.x11.input.InputStub;
 
 import java.nio.charset.StandardCharsets;
 
-public class TvPresentationController implements DisplayManager.DisplayListener {
+/**
+ * Exact 1:1 NovaTV 16:9 Phone Controller & External Display Presentation,
+ * powered directly by Termux:X11 native OpenGL 60fps LorieView.
+ */
+public class TvPresentationController implements DisplayManager.DisplayListener, SensorEventListener {
     private static final String TAG = "NovaTV-X11";
-    private static final String PREFS = "novatv_x11_prefs";
+    private static final String PREFS_NAME = "novatv_x11_prefs";
+    private static final String TERMUX_PKG = "com.termux";
+    private static final String RUN_CMD_SERVICE = "com.termux.app.RunCommandService";
+    private static final String RUN_CMD_ACTION = "com.termux.RUN_COMMAND";
+    private static final String RUN_CMD_PERM = "com.termux.permission.RUN_COMMAND";
+    private static final String PREFIX_BIN = "/data/data/com.termux/files/usr/bin/";
+    private static final String TERMUX_HOME = "/data/data/com.termux/files/home";
 
-    private static final int KEY_ESC = 1;
-    private static final int KEY_BACKSPACE = 14;
-    private static final int KEY_TAB = 15;
-    private static final int KEY_ENTER = 28;
-    private static final int KEY_LEFTCTRL = 29;
-    private static final int KEY_A = 30;
-    private static final int KEY_C = 46;
-    private static final int KEY_V = 47;
-    private static final int KEY_LEFTALT = 56;
-    private static final int KEY_F11 = 87;
+    public static final int KEY_LEFTALT = 56;
+    public static final int KEY_F11 = 87;
+
+    private static final String[] RES_LIST = new String[]{"1920x1080", "1600x900", "1280x720"};
 
     private static final int[] TERMUX_UI_IDS = new int[] {
         R.id.mouse_helper_visibility,
@@ -64,73 +84,142 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
     private final ViewGroup lorieParent;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final SharedPreferences prefs;
+    private final AudioManager audioManager;
+    private final SensorManager sensorManager;
+    private final NovaTurboOverlay turboOverlay;
+    private Sensor activeMotionSensor;
 
-    private TvPresentation activePresentation;
-    private View phonePadOverlay;
-    private View cinemaDimOverlay;
-    private LinearLayout kbBarContainer;
-    private EditText kbEditText;
-    private TextView speedBtn;
+    private int resIdx = 0;
+    private float mouseSpeed = 1.9f;
+    private boolean airMouseEnabled = false;
+    private boolean arrowsScrollMode = true;
+    private boolean dimMode = false;
+    private boolean useGyro = false;
+    private boolean tiltCalibrated = false;
+    private float baseAx = 0f, baseAy = 0f;
+    private float smoothAx = 0f, smoothAy = 0f;
 
     private boolean started = false;
-    private float mouseSpeed = 2.0f;
-    private final float[] speedSteps = new float[] {1.4f, 2.0f, 2.6f, 3.2f};
+    private TvPresentation activePresentation;
+    private FrameLayout phoneRootOverlay;
+    private View statusDot;
+    private TextView compactStatusText;
+    private TextView tempText;
+    private TextView airBadge;
+    private View dimOverlay;
+    private LinearLayout permBanner;
+    private Button permBtn;
+    private Button overlayBtn;
+    private NovaKeyboardBar keyboardBar;
+    private String latestTvStatus = "جاري البحث عن AnyCast...";
 
-    // Touchpad state (NovaTV exact gestures + 400ms double-tap-and-drag)
-    private float lastX, lastY, downX, downY;
-    private long downTime = 0, lastTapTime = 0;
-    private boolean moved = false, dragging = false, twoFinger = false;
-    private float twoStartY = 0, twoStartX = 0;
-    private float scrollAccumX = 0, scrollAccumY = 0;
-
-    // Live-synced keyboard bar state
-    private String lastSynced = "";
-    private boolean ignoreWatch = false;
-    private boolean repeating = false;
-    private Runnable repeatTask;
+    private final Runnable tempPollTask = new Runnable() {
+        @Override public void run() {
+            updateTemperatureBadge();
+            handler.postDelayed(this, 8000);
+        }
+    };
 
     public TvPresentationController(MainActivity activity, DisplayManager dm, LorieView lorieView, ViewGroup lorieParent) {
         this.activity = activity;
         this.displayManager = dm;
         this.lorieView = lorieView;
         this.lorieParent = lorieParent;
-        this.prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        this.mouseSpeed = prefs.getFloat("mouse_speed", 2.0f);
+        this.prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.resIdx = prefs.getInt("res_idx", 0);
+        if (this.resIdx < 0 || this.resIdx >= RES_LIST.length) this.resIdx = 0;
+        this.mouseSpeed = prefs.getFloat("mouse_speed", 1.9f);
+        this.airMouseEnabled = prefs.getBoolean("air_mouse", false);
+        this.arrowsScrollMode = prefs.getBoolean("arrows_scroll", true);
+        this.audioManager = (AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
+        this.sensorManager = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
+        if (sensorManager != null) {
+            Sensor gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            if (gyro != null) {
+                activeMotionSensor = gyro;
+                useGyro = true;
+            } else {
+                activeMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                useGyro = false;
+            }
+        }
+        this.turboOverlay = new NovaTurboOverlay(this, activity.getApplicationContext());
     }
 
-    public boolean isAttachedToTv() {
-        return activePresentation != null;
-    }
+    public boolean isAttachedToTv() { return activePresentation != null; }
 
     public void start() {
         if (started) return;
         started = true;
-        enforceX11Preferences();
+        applyResolutionPrefs();
         displayManager.registerDisplayListener(this, handler);
         checkDisplays();
         handler.postDelayed(this::checkDisplays, 1500);
     }
 
+    public void onResume() {
+        if (!started) return;
+        turboOverlay.hide();
+        if (isAttachedToTv()) {
+            hideTermuxUi();
+            updatePermUI();
+            updateTemperatureBadge();
+            tiltCalibrated = false;
+            updateAirMouseListener();
+            handler.removeCallbacks(tempPollTask);
+            handler.post(tempPollTask);
+        } else {
+            checkDisplays();
+        }
+    }
+
+    public void onPause() {
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+        handler.removeCallbacks(tempPollTask);
+    }
+
     public void stop() {
         if (!started) return;
         started = false;
+        turboOverlay.hide();
+        if (sensorManager != null) sensorManager.unregisterListener(this);
         handler.removeCallbacksAndMessages(null);
         try { displayManager.unregisterDisplayListener(this); } catch (Exception ignored) {}
         detachFromTv();
     }
 
-    private void enforceX11Preferences() {
+    public boolean handleVolumeKey(int keyCode) {
+        if (!isAttachedToTv() || audioManager == null) return false;
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+            return true;
+        }
+        return false;
+    }
+
+    private void applyResolutionPrefs() {
         try {
+            String res = RES_LIST[resIdx];
             SharedPreferences x11Prefs = activity.getSharedPreferences(
                     activity.getPackageName() + "_preferences", Context.MODE_PRIVATE);
             x11Prefs.edit()
                     .putString("displayResolutionMode", "exact")
-                    .putString("displayResolutionExact", "1920x1080")
+                    .putString("displayResolutionExact", res)
                     .putBoolean("showAdditionalKbd", false)
                     .putBoolean("additionalKbdVisible", false)
                     .apply();
+            Intent i = new Intent("com.termux.x11.CHANGE_PREFERENCE");
+            i.setPackage(activity.getPackageName());
+            i.putExtra("displayResolutionMode", "exact");
+            i.putExtra("displayResolutionExact", res);
+            i.putExtra("showAdditionalKbd", "false");
+            i.putExtra("additionalKbdVisible", "false");
+            activity.sendBroadcast(i);
         } catch (Exception e) {
-            Log.w(TAG, "prefs enforce err: " + e.getMessage());
+            Log.w(TAG, "applyResolutionPrefs: " + e.getMessage());
         }
     }
 
@@ -139,9 +228,7 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
             View v = activity.findViewById(id);
             if (v != null) v.setVisibility(View.GONE);
         }
-        if (phonePadOverlay != null) {
-            phonePadOverlay.bringToFront();
-        }
+        if (phoneRootOverlay != null) phoneRootOverlay.bringToFront();
     }
 
     @Override public void onDisplayAdded(int displayId) { checkDisplays(); }
@@ -177,37 +264,55 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
         }
     }
 
+    private boolean canUseOverlay() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(activity);
+    }
+
     private void attachToTv(Display display) {
         detachFromTv();
         try {
-            enforceX11Preferences();
+            applyResolutionPrefs();
+            DisplayMetrics dm = new DisplayMetrics();
+            display.getRealMetrics(dm);
+            latestTvStatus = "✓ متصل: " + display.getName() + " (" + dm.widthPixels + "×" + dm.heightPixels + ")";
+
             lorieView.setKeepNativeOnDetach(true);
             lorieView.prepareForPresentation();
             if (lorieView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) lorieView.getParent()).removeView(lorieView);
             }
-            activePresentation = new TvPresentation(activity, display);
+            boolean overlayMode = canUseOverlay();
+            activePresentation = new TvPresentation(overlayMode ? activity.getApplicationContext() : activity, display, overlayMode);
             activePresentation.show();
-            showPhoneOverlay();
+
+            showNovaTvPhoneUi();
             hideTermuxUi();
+            updatePermUI();
+            updateTemperatureBadge();
+            updateAirMouseListener();
+            handler.removeCallbacks(tempPollTask);
+            handler.post(tempPollTask);
+
             handler.postDelayed(() -> {
                 hideTermuxUi();
                 lorieView.sendSurface();
-                lorieView.refreshCursorSurface();
+                lorieView.prepareForPresentation();
             }, 300);
             handler.postDelayed(() -> {
                 hideTermuxUi();
-                lorieView.refreshCursorSurface();
+                lorieView.prepareForPresentation();
             }, 1200);
-            Toast.makeText(activity, "📺 متصل بالتلفاز (1920×1080): " + display.getName(), Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.e(TAG, "attachToTv failed", e);
-            Toast.makeText(activity, "خطأ اتصال الشاشة: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, "خطأ اتصال التلفاز: " + e.getMessage(), Toast.LENGTH_LONG).show();
             restoreLorieToPhone();
         }
     }
 
     private void detachFromTv() {
+        turboOverlay.hide();
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+        handler.removeCallbacks(tempPollTask);
         removePhoneOverlay();
         if (activePresentation != null) {
             try { activePresentation.dismiss(); } catch (Exception ignored) {}
@@ -232,15 +337,33 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
     }
 
     private class TvPresentation extends Presentation {
-        TvPresentation(Context outerContext, Display display) { super(outerContext, display); }
+        private final boolean overlayMode;
+
+        TvPresentation(Context outerContext, Display display, boolean overlayMode) {
+            super(outerContext, display);
+            this.overlayMode = overlayMode;
+        }
 
         @Override protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             Window w = getWindow();
             if (w != null) {
-                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                        | WindowManager.LayoutParams.FLAG_FULLSCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+                w.requestFeature(Window.FEATURE_NO_TITLE);
+                if (overlayMode) {
+                    int type = (Build.VERSION.SDK_INT >= 26)
+                            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                            : WindowManager.LayoutParams.TYPE_SYSTEM_ALERT;
+                    w.setType(type);
+                }
+                int flags = WindowManager.LayoutParams.FLAG_FULLSCREEN
+                        | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+                w.setFlags(flags, flags);
+                w.getDecorView().setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
             }
             FrameLayout root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);
@@ -251,420 +374,795 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
         }
     }
 
-    // ==================== NovaTV Phone Controller UI ====================
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, activity.getResources().getDisplayMetrics());
-    }
-
-    private GradientDrawable pill(int color, int radiusDp, int strokeColor) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
-        return d;
-    }
-
-    private TextView makeBtn(String text, int bg, int fg) {
-        TextView tv = new TextView(activity);
-        tv.setText(text);
-        tv.setTextColor(fg);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tv.setGravity(Gravity.CENTER);
-        tv.setBackground(pill(bg, 10, 0x33FFFFFF));
-        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
-        return tv;
-    }
-
-    private void showPhoneOverlay() {
-        removePhoneOverlay();
-        ViewGroup contentRoot = activity.findViewById(android.R.id.content);
-        if (contentRoot == null) contentRoot = lorieParent;
-
-        FrameLayout outer = new FrameLayout(activity);
-        outer.setBackgroundColor(0xFF0A0D12);
-        outer.setClickable(true);
-        outer.setFocusable(true);
-
-        LinearLayout mainCol = new LinearLayout(activity);
-        mainCol.setOrientation(LinearLayout.VERTICAL);
-        mainCol.setPadding(dp(8), dp(28), dp(8), dp(10));
-
-        // 1) Top Bar
-        LinearLayout topBar = new LinearLayout(activity);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView title = new TextView(activity);
-        title.setText("📺 NovaTV X11 • 1920×1080");
-        title.setTextColor(0xFFE2E8F0);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        topBar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        speedBtn = makeBtn(String.format("سرعة %.1fx", mouseSpeed), 0xFF1E293B, 0xFF38BDF8);
-        speedBtn.setOnClickListener(v -> cycleSpeed());
-        LinearLayout.LayoutParams lpSp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpSp.setMargins(dp(4), 0, dp(4), 0);
-        topBar.addView(speedBtn, lpSp);
-
-        TextView dimBtn = makeBtn("🌙 تعتيم", 0xFF1E293B, 0xFFFBBF24);
-        dimBtn.setOnClickListener(v -> toggleCinemaDim(true));
-        topBar.addView(dimBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        mainCol.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // 2) Live-Synced Keyboard Bar (initially hidden)
-        kbBarContainer = buildKeyboardBar();
-        kbBarContainer.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lpKb = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpKb.setMargins(0, dp(6), 0, 0);
-        mainCol.addView(kbBarContainer, lpKb);
-
-        // 3) Main Dark Touchpad
-        FrameLayout pad = new FrameLayout(activity);
-        pad.setBackground(pill(0xFF111827, 16, 0xFF1F2937));
-        TextView hint = new TextView(activity);
-        hint.setText("لوحة اللمس (Touchpad)\n• إصبع واحد: تحريك / نقر يسار\n• نقرتين مع السحب: تحريك النوافذ\n• إصبعين: تمرير / نقر يمين");
-        hint.setTextColor(0xFF475569);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hint.setGravity(Gravity.CENTER);
-        pad.addView(hint, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        pad.setOnTouchListener(this::handleTouchpadEvent);
-
-        LinearLayout.LayoutParams lpPad = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        lpPad.setMargins(0, dp(8), 0, dp(8));
-        mainCol.addView(pad, lpPad);
-
-        // 4) Scroll Arrows Row (hold to repeat)
-        LinearLayout arrowsRow = new LinearLayout(activity);
-        arrowsRow.setOrientation(LinearLayout.HORIZONTAL);
-        arrowsRow.setGravity(Gravity.CENTER);
-        addHoldScrollBtn(arrowsRow, "◀", -1f, 0f);
-        addHoldScrollBtn(arrowsRow, "▲", 0f, -1f);
-        addHoldScrollBtn(arrowsRow, "▼", 0f, 1f);
-        addHoldScrollBtn(arrowsRow, "▶", 1f, 0f);
-        LinearLayout.LayoutParams lpArr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpArr.setMargins(0, 0, 0, dp(6));
-        mainCol.addView(arrowsRow, lpArr);
-
-        // 5) Bottom NovaTV Shortcut Row
-        LinearLayout shortcuts = new LinearLayout(activity);
-        shortcuts.setOrientation(LinearLayout.HORIZONTAL);
-        addShortcutBtn(shortcuts, "⌨ كيبورد", 0xFF0EA5E9, Color.WHITE, this::toggleKeyboardBar);
-        addShortcutBtn(shortcuts, "Alt+Tab", 0xFF1E293B, 0xFFE2E8F0, () -> sendCombo(KEY_LEFTALT, KEY_TAB));
-        addShortcutBtn(shortcuts, "F11", 0xFF1E293B, 0xFFE2E8F0, () -> sendKeyTap(KEY_F11));
-        addShortcutBtn(shortcuts, "Enter", 0xFF1E293B, 0xFFE2E8F0, () -> sendKeyTap(KEY_ENTER));
-        addShortcutBtn(shortcuts, "Esc", 0xFF3F1D2B, 0xFFFCA5A5, () -> sendKeyTap(KEY_ESC));
-        mainCol.addView(shortcuts, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        outer.addView(mainCol, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // 6) Cinema Dim Overlay
-        FrameLayout dim = new FrameLayout(activity);
-        dim.setBackgroundColor(Color.BLACK);
-        dim.setVisibility(View.GONE);
-        dim.setOnTouchListener(this::handleTouchpadEvent);
-        TextView wakeBtn = makeBtn("☀️ إظهار", 0x331E293B, 0x9994A3B8);
-        wakeBtn.setOnClickListener(v -> toggleCinemaDim(false));
-        FrameLayout.LayoutParams lpWake = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        lpWake.setMargins(0, dp(32), dp(12), 0);
-        dim.addView(wakeBtn, lpWake);
-        cinemaDimOverlay = dim;
-        outer.addView(dim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        phonePadOverlay = outer;
-        contentRoot.addView(outer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        outer.bringToFront();
-    }
-
-    private void removePhoneOverlay() {
-        stopRepeat();
-        if (phonePadOverlay != null) {
-            if (phonePadOverlay.getParent() instanceof ViewGroup) {
-                ((ViewGroup) phonePadOverlay.getParent()).removeView(phonePadOverlay);
-            }
-            phonePadOverlay = null;
-            cinemaDimOverlay = null;
-            kbBarContainer = null;
-            kbEditText = null;
+    // ==================== Direct X11 Input Bridge ====================
+    public void moveMouseRelative(float dx, float dy) {
+        if (Math.abs(dx) > 0.05f || Math.abs(dy) > 0.05f) {
+            lorieView.sendMouseEvent(dx, dy, InputStub.BUTTON_UNDEFINED, false, true);
         }
     }
 
-    private void addShortcutBtn(LinearLayout parent, String label, int bg, int fg, Runnable action) {
-        TextView b = makeBtn(label, bg, fg);
-        b.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(dp(3), 0, dp(3), 0);
-        parent.addView(b, lp);
+    public void setLeftButton(boolean down) {
+        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, down, true);
     }
 
-    private void addHoldScrollBtn(LinearLayout parent, String label, float dx, float dy) {
-        TextView b = makeBtn(label, 0xFF172033, 0xFF93C5FD);
-        b.setOnTouchListener((v, e) -> {
-            int a = e.getActionMasked();
-            if (a == MotionEvent.ACTION_DOWN) {
-                startRepeat(() -> lorieView.sendMouseWheelEvent(dx * 60f, dy * 60f));
-                return true;
-            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                stopRepeat();
-                return true;
-            }
-            return false;
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(dp(4), 0, dp(4), 0);
-        parent.addView(b, lp);
+    public void clickLeft() {
+        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, true, true);
+        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, false, true);
     }
 
-    private void cycleSpeed() {
-        int next = 0;
-        for (int i = 0; i < speedSteps.length; i++) {
-            if (Math.abs(mouseSpeed - speedSteps[i]) < 0.1f) {
-                next = (i + 1) % speedSteps.length;
-                break;
-            }
-        }
-        mouseSpeed = speedSteps[next];
-        prefs.edit().putFloat("mouse_speed", mouseSpeed).apply();
-        if (speedBtn != null) speedBtn.setText(String.format("سرعة %.1fx", mouseSpeed));
+    public void clickRight() {
+        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_RIGHT, true, true);
+        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_RIGHT, false, true);
     }
 
-    private void toggleCinemaDim(boolean dim) {
-        if (cinemaDimOverlay != null) {
-            cinemaDimOverlay.setVisibility(dim ? View.VISIBLE : View.GONE);
-        }
+    public void sendScroll(float dx, float dy) {
+        lorieView.sendMouseWheelEvent(dx, dy);
     }
 
-    // ==================== Touchpad Engine ====================
-    private boolean handleTouchpadEvent(View v, MotionEvent e) {
-        int action = e.getActionMasked();
-        switch (action) {
-            case MotionEvent.ACTION_DOWN:
-                downX = lastX = e.getX();
-                downY = lastY = e.getY();
-                downTime = System.currentTimeMillis();
-                moved = false;
-                twoFinger = false;
-                if (downTime - lastTapTime < 400) {
-                    dragging = true;
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, true, true);
-                } else {
-                    dragging = false;
-                }
-                return true;
-
-            case MotionEvent.ACTION_POINTER_DOWN:
-                if (e.getPointerCount() == 2) {
-                    if (dragging) {
-                        lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, false, true);
-                        dragging = false;
-                    }
-                    twoFinger = true;
-                    moved = false;
-                    twoStartX = (e.getX(0) + e.getX(1)) * 0.5f;
-                    twoStartY = (e.getY(0) + e.getY(1)) * 0.5f;
-                    scrollAccumX = 0;
-                    scrollAccumY = 0;
-                }
-                return true;
-
-            case MotionEvent.ACTION_MOVE:
-                if (twoFinger && e.getPointerCount() >= 2) {
-                    float cx = (e.getX(0) + e.getX(1)) * 0.5f;
-                    float cy = (e.getY(0) + e.getY(1)) * 0.5f;
-                    float dx = cx - twoStartX;
-                    float dy = cy - twoStartY;
-                    twoStartX = cx;
-                    twoStartY = cy;
-                    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
-                    scrollAccumX += dx;
-                    scrollAccumY += dy;
-                    if (Math.abs(scrollAccumX) >= 12 || Math.abs(scrollAccumY) >= 12) {
-                        lorieView.sendMouseWheelEvent(-scrollAccumX * 2.5f, -scrollAccumY * 2.5f);
-                        scrollAccumX = 0;
-                        scrollAccumY = 0;
-                    }
-                    return true;
-                }
-                if (!twoFinger) {
-                    float x = e.getX(), y = e.getY();
-                    float dx = (x - lastX) * mouseSpeed;
-                    float dy = (y - lastY) * mouseSpeed;
-                    lastX = x;
-                    lastY = y;
-                    if (Math.hypot(x - downX, y - downY) > 10) moved = true;
-                    if (Math.abs(dx) > 0.1f || Math.abs(dy) > 0.1f) {
-                        lorieView.sendMouseEvent(dx, dy, InputStub.BUTTON_UNDEFINED, false, true);
-                    }
-                }
-                return true;
-
-            case MotionEvent.ACTION_POINTER_UP:
-                if (twoFinger && !moved && System.currentTimeMillis() - downTime < 350) {
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_RIGHT, true, true);
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_RIGHT, false, true);
-                    moved = true;
-                }
-                return true;
-
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                if (dragging) {
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, false, true);
-                    dragging = false;
-                } else if (!twoFinger && !moved && System.currentTimeMillis() - downTime < 300) {
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, true, true);
-                    lorieView.sendMouseEvent(0, 0, InputStub.BUTTON_LEFT, false, true);
-                    lastTapTime = System.currentTimeMillis();
-                }
-                twoFinger = false;
-                return true;
-        }
-        return true;
-    }
-
-    // ==================== Live-Synced Keyboard Bar ====================
-    private LinearLayout buildKeyboardBar() {
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(pill(0xFF151E2E, 12, 0xFF334155));
-        box.setPadding(dp(8), dp(8), dp(8), dp(8));
-
-        LinearLayout row1 = new LinearLayout(activity);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.setGravity(Gravity.CENTER_VERTICAL);
-
-        kbEditText = new EditText(activity);
-        kbEditText.setHint("اكتب هنا (عربي / إنجليزي)...");
-        kbEditText.setHintTextColor(0xFF64748B);
-        kbEditText.setTextColor(Color.WHITE);
-        kbEditText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        kbEditText.setSingleLine(true);
-        kbEditText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        kbEditText.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        kbEditText.setBackground(pill(0xFF0F172A, 8, 0xFF334155));
-        kbEditText.setPadding(dp(10), dp(8), dp(10), dp(8));
-        kbEditText.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override public void afterTextChanged(Editable s) {
-                if (ignoreWatch) return;
-                syncDiffToX11(s.toString());
-            }
-        });
-        kbEditText.setOnEditorActionListener((tv, actionId, event) -> {
-            if (actionId == EditorInfo.IME_ACTION_SEND || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
-                sendKeyTap(KEY_ENTER);
-                resetKbField();
-                return true;
-            }
-            return false;
-        });
-        row1.addView(kbEditText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView enterBtn = makeBtn("↵", 0xFF0284C7, Color.WHITE);
-        enterBtn.setOnClickListener(v -> { sendKeyTap(KEY_ENTER); resetKbField(); });
-        LinearLayout.LayoutParams lpE = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpE.setMargins(dp(6), 0, dp(4), 0);
-        row1.addView(enterBtn, lpE);
-
-        TextView closeBtn = makeBtn("✕", 0xFF475569, Color.WHITE);
-        closeBtn.setOnClickListener(v -> toggleKeyboardBar());
-        row1.addView(closeBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(row1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout row2 = new LinearLayout(activity);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams lpR2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpR2.setMargins(0, dp(6), 0, 0);
-        addShortcutBtn(row2, "Ctrl+A", 0xFF1E293B, 0xFFCBD5E1, () -> sendCombo(KEY_LEFTCTRL, KEY_A));
-        addShortcutBtn(row2, "Ctrl+C", 0xFF1E293B, 0xFFCBD5E1, () -> sendCombo(KEY_LEFTCTRL, KEY_C));
-        addShortcutBtn(row2, "Ctrl+V", 0xFF1E293B, 0xFFCBD5E1, () -> sendCombo(KEY_LEFTCTRL, KEY_V));
-
-        TextView delBtn = makeBtn("⌫ حذف", 0xFF7F1D1D, Color.WHITE);
-        delBtn.setOnTouchListener((v, e) -> {
-            int a = e.getActionMasked();
-            if (a == MotionEvent.ACTION_DOWN) {
-                startRepeat(() -> sendKeyTap(KEY_BACKSPACE));
-                return true;
-            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                stopRepeat();
-                return true;
-            }
-            return false;
-        });
-        LinearLayout.LayoutParams lpD = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lpD.setMargins(dp(3), 0, dp(3), 0);
-        row2.addView(delBtn, lpD);
-
-        addShortcutBtn(row2, "حقل جديد", 0xFF1E293B, 0xFF38BDF8, this::resetKbField);
-        box.addView(row2, lpR2);
-        return box;
-    }
-
-    private void syncDiffToX11(String now) {
-        int common = 0;
-        int minLen = Math.min(lastSynced.length(), now.length());
-        while (common < minLen && lastSynced.charAt(common) == now.charAt(common)) common++;
-        int deletes = lastSynced.length() - common;
-        for (int i = 0; i < deletes; i++) sendKeyTap(KEY_BACKSPACE);
-        if (common < now.length()) {
-            String added = now.substring(common);
-            lorieView.sendTextEvent(added.getBytes(StandardCharsets.UTF_8));
-        }
-        lastSynced = now;
-    }
-
-    private void resetKbField() {
-        ignoreWatch = true;
-        lastSynced = "";
-        if (kbEditText != null) kbEditText.setText("");
-        ignoreWatch = false;
-    }
-
-    private void toggleKeyboardBar() {
-        if (kbBarContainer == null || kbEditText == null) return;
-        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (kbBarContainer.getVisibility() == View.VISIBLE) {
-            kbBarContainer.setVisibility(View.GONE);
-            if (imm != null) imm.hideSoftInputFromWindow(kbEditText.getWindowToken(), 0);
-        } else {
-            resetKbField();
-            kbBarContainer.setVisibility(View.VISIBLE);
-            kbEditText.requestFocus();
-            if (imm != null) imm.showSoftInput(kbEditText, InputMethodManager.SHOW_IMPLICIT);
-        }
-    }
-
-    private void sendKeyTap(int scanCode) {
+    public void sendKeyTap(int scanCode) {
         lorieView.sendKeyEvent(scanCode, 0, true);
         lorieView.sendKeyEvent(scanCode, 0, false);
     }
 
-    private void sendCombo(int modScan, int keyScan) {
+    public void sendKeyCombo(int modScan, int keyScan) {
         lorieView.sendKeyEvent(modScan, 0, true);
         lorieView.sendKeyEvent(keyScan, 0, true);
         lorieView.sendKeyEvent(keyScan, 0, false);
         lorieView.sendKeyEvent(modScan, 0, false);
     }
 
-    private void startRepeat(Runnable r) {
-        stopRepeat();
-        repeating = true;
-        r.run();
-        repeatTask = new Runnable() {
+    public void sendAltTab() {
+        lorieView.sendKeyEvent(KEY_LEFTALT, 0, true);
+        handler.postDelayed(() -> lorieView.sendKeyEvent(NovaKeyboardBar.KEY_TAB, 0, true), 30);
+        handler.postDelayed(() -> lorieView.sendKeyEvent(NovaKeyboardBar.KEY_TAB, 0, false), 70);
+        handler.postDelayed(() -> lorieView.sendKeyEvent(KEY_LEFTALT, 0, false), 105);
+    }
+
+    public void sendTextDelta(int backspaces, String added) {
+        for (int i = 0; i < backspaces; i++) {
+            sendKeyTap(NovaKeyboardBar.KEY_BACKSPACE);
+        }
+        if (added != null && added.length() > 0) {
+            lorieView.sendTextEvent(added.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    // ==================== Exact 1:1 NovaTV 16:9 Phone UI ====================
+    private void showNovaTvPhoneUi() {
+        removePhoneOverlay();
+        ViewGroup contentRoot = activity.findViewById(android.R.id.content);
+        if (contentRoot == null) contentRoot = lorieParent;
+
+        Window w = activity.getWindow();
+        if (w != null) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                w.setStatusBarColor(Color.parseColor("#090E1A"));
+                w.setNavigationBarColor(Color.parseColor("#090E1A"));
+            }
+        }
+
+        FrameLayout outerRoot = new FrameLayout(activity);
+        outerRoot.setBackgroundColor(Color.parseColor("#090E1A"));
+        outerRoot.setClickable(true);
+        outerRoot.setFocusable(true);
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(10), dp(28), dp(10), dp(10));
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        outerRoot.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // 1. Compact Sleek Top Bar
+        LinearLayout topBar = new LinearLayout(activity);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackground(roundRect("#111827", "#1E293B", 14, 1));
+        topBar.setPadding(dp(10), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        tbLp.bottomMargin = dp(8);
+        root.addView(topBar, tbLp);
+
+        statusDot = new View(activity);
+        statusDot.setBackground(circleShape("#34D399"));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotLp.setMarginEnd(dp(8));
+        topBar.addView(statusDot, dotLp);
+
+        compactStatusText = new TextView(activity);
+        compactStatusText.setTextColor(Color.parseColor("#F1F5F9"));
+        compactStatusText.setTextSize(13);
+        compactStatusText.setTypeface(Typeface.DEFAULT_BOLD);
+        compactStatusText.setSingleLine(true);
+        compactStatusText.setText("NovaTV X11  •  " + RES_LIST[resIdx]);
+        compactStatusText.setOnClickListener(v -> showSettingsDialog());
+        topBar.addView(compactStatusText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 8-Core Turbo Mode Button
+        FrameLayout turboBtn = new FrameLayout(activity);
+        turboBtn.setBackground(roundRect("#064E3B", "#10B981", 10, 1));
+        ImageView turboIc = makeIconView(R.drawable.novatv_ic_bolt, "#34D399", 20);
+        FrameLayout.LayoutParams ticLp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        ticLp.gravity = Gravity.CENTER;
+        turboBtn.addView(turboIc, ticLp);
+        turboBtn.setOnClickListener(v -> activateTurbo8CoreMode());
+        LinearLayout.LayoutParams turboLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        turboLp.setMarginEnd(dp(6));
+        topBar.addView(turboBtn, turboLp);
+
+        // Temperature Pill
+        LinearLayout tempPill = new LinearLayout(activity);
+        tempPill.setOrientation(LinearLayout.HORIZONTAL);
+        tempPill.setGravity(Gravity.CENTER_VERTICAL);
+        tempPill.setBackground(roundRect("#0F172A", "#1E293B", 10, 1));
+        tempPill.setPadding(dp(6), dp(4), dp(6), dp(4));
+        LinearLayout.LayoutParams tpPillLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tpPillLp.setMarginEnd(dp(6));
+        tempPill.addView(makeIconView(R.drawable.novatv_ic_thermo, "#38BDF8", 14));
+        tempText = new TextView(activity);
+        tempText.setTextColor(Color.parseColor("#CBD5E1"));
+        tempText.setTextSize(11);
+        tempText.setPadding(dp(3), 0, dp(2), 0);
+        tempText.setText("--°C");
+        tempPill.addView(tempText);
+        topBar.addView(tempPill, tpPillLp);
+
+        // Cinema Dim Button
+        View dimBtn = makeTopIconBtn(R.drawable.novatv_ic_moon, "#CBD5E1", "#1E293B");
+        dimBtn.setOnClickListener(v -> setDimMode(true));
+        LinearLayout.LayoutParams dimLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        dimLp.setMarginEnd(dp(6));
+        topBar.addView(dimBtn, dimLp);
+
+        // Settings Button
+        View settingsBtn = makeTopIconBtn(R.drawable.novatv_ic_settings, "#38BDF8", "#1E293B");
+        settingsBtn.setOnClickListener(v -> showSettingsDialog());
+        topBar.addView(settingsBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        // Optional Permissions Banner
+        permBanner = new LinearLayout(activity);
+        permBanner.setOrientation(LinearLayout.VERTICAL);
+        root.addView(permBanner, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        permBtn = makeTextBtn("منح صلاحية أوامر Termux (مرة واحدة)", "#D97706", "#FFFFFF");
+        permBtn.setOnClickListener(v -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                activity.requestPermissions(new String[]{RUN_CMD_PERM}, 77);
+            }
+        });
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        pLp.bottomMargin = dp(6);
+        permBanner.addView(permBtn, pLp);
+
+        overlayBtn = makeTextBtn("تفعيل بقاء التلفاز شغالاً ووضع 8 أنوية", "#7C3AED", "#FFFFFF");
+        overlayBtn.setOnClickListener(v -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + activity.getPackageName()));
+                activity.startActivity(i);
+            }
+        });
+        LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        oLp.bottomMargin = dp(6);
+        permBanner.addView(overlayBtn, oLp);
+
+        // 2. Shortcut Row: Keyboard + English Keycaps
+        LinearLayout toolRow = new LinearLayout(activity);
+        toolRow.setOrientation(LinearLayout.HORIZONTAL);
+        toolRow.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        trLp.bottomMargin = dp(8);
+        root.addView(toolRow, trLp);
+
+        View kbdIconBtn = makeTopIconBtn(R.drawable.novatv_ic_keyboard, "#38BDF8", "#111827");
+        kbdIconBtn.setOnClickListener(v -> toggleKeyboard());
+        toolRow.addView(kbdIconBtn, weightLp(0.95f, 5));
+
+        toolRow.addView(makeKeycapBtn("Alt+Tab", "#A78BFA", v -> sendAltTab()), weightLp(1.25f, 5));
+        toolRow.addView(makeKeycapBtn("F11", "#FBBF24", v -> sendKeyTap(KEY_F11)), weightLp(0.85f, 5));
+        toolRow.addView(makeKeycapBtn("Enter", "#60A5FA", v -> sendKeyTap(NovaKeyboardBar.KEY_ENTER)), weightLp(1.05f, 5));
+        toolRow.addView(makeKeycapBtn("Esc", "#F87171", v -> sendKeyTap(NovaKeyboardBar.KEY_ESC)), weightLp(0.85f, 0));
+
+        // Live-Synced Keyboard Bar
+        keyboardBar = new NovaKeyboardBar(activity, new NovaKeyboardBar.HostCallback() {
+            @Override public void sendKeyTap(int scanCode) { TvPresentationController.this.sendKeyTap(scanCode); }
+            @Override public void sendKeyCombo(int modScan, int keyScan) { TvPresentationController.this.sendKeyCombo(modScan, keyScan); }
+            @Override public void sendTextDelta(int backspaces, String added) { TvPresentationController.this.sendTextDelta(backspaces, added); }
+            @Override public void onRequestCloseKeyboard() {
+                if (keyboardBar != null) keyboardBar.hideBarAndKeyboard();
+            }
+        });
+        LinearLayout.LayoutParams kbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        kbLp.bottomMargin = dp(8);
+        root.addView(keyboardBar, kbLp);
+
+        // 3. Expansive Trackpad Area
+        FrameLayout trackpadWrapper = new FrameLayout(activity);
+        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        tpLp.bottomMargin = dp(8);
+        root.addView(trackpadWrapper, tpLp);
+
+        NovaTouchpadView mainTouchpad = new NovaTouchpadView(activity);
+        trackpadWrapper.addView(mainTouchpad, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        airBadge = new TextView(activity);
+        airBadge.setText(useGyro ? "الماوس الهوائي نشط" : "الماوس بالميلان نشط • اضغط لتصفير المركز");
+        airBadge.setTextColor(Color.parseColor("#38BDF8"));
+        airBadge.setTextSize(11);
+        airBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        airBadge.setBackground(roundRect("#0C2D48", "#38BDF8", 12, 1));
+        airBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        airBadge.setVisibility(airMouseEnabled ? View.VISIBLE : View.GONE);
+        airBadge.setOnClickListener(v -> {
+            tiltCalibrated = false;
+            Toast.makeText(activity, "تم تصفير زاوية الماوس", Toast.LENGTH_SHORT).show();
+        });
+        FrameLayout.LayoutParams abLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        abLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        abLp.topMargin = dp(10);
+        trackpadWrapper.addView(airBadge, abLp);
+
+        // 4. Bottom 4 Directional Buttons (Vector Icons)
+        LinearLayout row3 = new LinearLayout(activity);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
+        row3.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        root.addView(row3, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
+
+        row3.addView(makeSmartDirectionBtn(R.drawable.novatv_ic_arrow_left, -1f, 0f, NovaKeyboardBar.KEY_LEFT), weightLp(1f, 6));
+        row3.addView(makeSmartDirectionBtn(R.drawable.novatv_ic_arrow_up, 0f, -1f, NovaKeyboardBar.KEY_UP), weightLp(1f, 6));
+        row3.addView(makeSmartDirectionBtn(R.drawable.novatv_ic_arrow_down, 0f, 1f, NovaKeyboardBar.KEY_DOWN), weightLp(1f, 6));
+        row3.addView(makeSmartDirectionBtn(R.drawable.novatv_ic_arrow_right, 1f, 0f, NovaKeyboardBar.KEY_RIGHT), weightLp(1f, 0));
+
+        // 5. Cinema Dim Black Overlay
+        FrameLayout dimContainer = new FrameLayout(activity);
+        dimContainer.setBackgroundColor(Color.parseColor("#FA000000"));
+        dimContainer.setVisibility(View.GONE);
+        NovaTouchpadView blindPad = new NovaTouchpadView(activity);
+        blindPad.setBackgroundColor(Color.TRANSPARENT);
+        blindPad.removeAllViews();
+        dimContainer.addView(blindPad, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        TextView wakeChip = new TextView(activity);
+        wakeChip.setText("وضع التعتيم نشط  •  اضغط هنا لإظهار الواجهة");
+        wakeChip.setTextColor(Color.parseColor("#64748B"));
+        wakeChip.setTextSize(12);
+        wakeChip.setBackground(roundRect("#111827", "#1E293B", 16, 1));
+        wakeChip.setPadding(dp(14), dp(8), dp(14), dp(8));
+        wakeChip.setOnClickListener(v -> setDimMode(false));
+        FrameLayout.LayoutParams wcLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        wcLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        wcLp.topMargin = dp(24);
+        dimContainer.addView(wakeChip, wcLp);
+
+        dimOverlay = dimContainer;
+        outerRoot.addView(dimOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        phoneRootOverlay = outerRoot;
+        contentRoot.addView(outerRoot, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        outerRoot.bringToFront();
+    }
+
+    private void removePhoneOverlay() {
+        if (phoneRootOverlay != null) {
+            if (phoneRootOverlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) phoneRootOverlay.getParent()).removeView(phoneRootOverlay);
+            }
+            phoneRootOverlay = null;
+            dimOverlay = null;
+            keyboardBar = null;
+            airBadge = null;
+            tempText = null;
+            compactStatusText = null;
+            statusDot = null;
+        }
+    }
+
+    private void updatePermUI() {
+        if (permBanner == null) return;
+        boolean termuxOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || activity.checkSelfPermission(RUN_CMD_PERM) == PackageManager.PERMISSION_GRANTED;
+        permBtn.setVisibility(termuxOk ? View.GONE : View.VISIBLE);
+        boolean overlayOk = canUseOverlay();
+        overlayBtn.setVisibility(overlayOk ? View.GONE : View.VISIBLE);
+        permBanner.setVisibility((termuxOk && overlayOk) ? View.GONE : View.VISIBLE);
+    }
+
+    private void setDimMode(boolean enabled) {
+        dimMode = enabled;
+        if (dimOverlay != null) dimOverlay.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        Window w = activity.getWindow();
+        if (w != null) {
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.screenBrightness = enabled ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            w.setAttributes(lp);
+        }
+    }
+
+    private void toggleKeyboard() {
+        if (keyboardBar == null) return;
+        if (keyboardBar.isBarVisible()) keyboardBar.hideBarAndKeyboard();
+        else keyboardBar.showBarAndKeyboard();
+    }
+
+    private void activateTurbo8CoreMode() {
+        if (!canUseOverlay()) {
+            Toast.makeText(activity, "فعّل صلاحية الظهور فوق التطبيقات أولاً لوضع 8 أنوية", Toast.LENGTH_LONG).show();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + activity.getPackageName())));
+            }
+            return;
+        }
+        try {
+            Intent launch = activity.getPackageManager().getLaunchIntentForPackage(TERMUX_PKG);
+            if (launch == null) {
+                launch = new Intent();
+                launch.setComponent(new ComponentName(TERMUX_PKG, "com.termux.app.TermuxActivity"));
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            activity.startActivity(launch);
+        } catch (Exception e) {
+            Toast.makeText(activity, "تعذر فتح Termux: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+        handler.postDelayed(turboOverlay::show, 220);
+    }
+
+    private void runTermuxScript(String scriptName) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && activity.checkSelfPermission(RUN_CMD_PERM) != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(new String[]{RUN_CMD_PERM}, 77);
+            return;
+        }
+        try {
+            Intent intent = new Intent();
+            intent.setClassName(TERMUX_PKG, RUN_CMD_SERVICE);
+            intent.setAction(RUN_CMD_ACTION);
+            intent.putExtra("com.termux.RUN_COMMAND_PATH", PREFIX_BIN + scriptName);
+            intent.putExtra("com.termux.RUN_COMMAND_WORKDIR", TERMUX_HOME);
+            intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity.startForegroundService(intent);
+            else activity.startService(intent);
+            Toast.makeText(activity, "جاري تنفيذ " + scriptName + "...", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(activity, "افتح Termux ثانية ثم ارجع هنا: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSettingsDialog() {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(Color.parseColor("#0F172A"));
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        TextView title = new TextView(activity);
+        title.setText("إعدادات NovaTV X11 (60fps)");
+        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setTextSize(16);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(10);
+        box.addView(title, tLp);
+
+        TextView infoTv = new TextView(activity);
+        infoTv.setTextColor(Color.parseColor("#94A3B8"));
+        infoTv.setTextSize(12);
+        infoTv.setText("التلفاز: " + latestTvStatus + "\nالدقة الحالية: " + RES_LIST[resIdx] + " (X11 مباشر)");
+        infoTv.setBackground(roundRect("#111827", "#1E293B", 10, 1));
+        infoTv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        iLp.bottomMargin = dp(12);
+        box.addView(infoTv, iLp);
+
+        final AlertDialog[] holder = new AlertDialog[1];
+
+        LinearLayout sessRow = new LinearLayout(activity);
+        sessRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        srLp.bottomMargin = dp(10);
+        box.addView(sessRow, srLp);
+
+        Button bStart = makeTextBtn("تشغيل X11", "#2563EB", "#FFFFFF");
+        bStart.setOnClickListener(v -> {
+            runTermuxScript("x11-on");
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        sessRow.addView(bStart, weightLp(1f, 4));
+
+        Button bConn = makeTextBtn("تحديث الشاشة", "#059669", "#FFFFFF");
+        bConn.setOnClickListener(v -> {
+            applyResolutionPrefs();
+            lorieView.sendSurface();
+            lorieView.prepareForPresentation();
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        sessRow.addView(bConn, weightLp(1f, 4));
+
+        Button bStop = makeTextBtn("إغلاق", "#DC2626", "#FFFFFF");
+        bStop.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            detachFromTv();
+        });
+        sessRow.addView(bStop, weightLp(1f, 0));
+
+        Button bTurbo = makeTextBtn("⚡ وضع 8 أنوية (تاتش باد كامل فوق Termux)", "#059669", "#FFFFFF");
+        bTurbo.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            activateTurbo8CoreMode();
+        });
+        LinearLayout.LayoutParams bTurboLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        bTurboLp.bottomMargin = dp(10);
+        box.addView(bTurbo, bTurboLp);
+
+        final Button bRes = makeTextBtn("الدقة المختارة: " + RES_LIST[resIdx] + " (اضغط للتبديل)", "#1E293B", "#38BDF8");
+        bRes.setOnClickListener(v -> {
+            resIdx = (resIdx + 1) % RES_LIST.length;
+            prefs.edit().putInt("res_idx", resIdx).apply();
+            applyResolutionPrefs();
+            bRes.setText("الدقة المختارة: " + RES_LIST[resIdx] + " (اضغط للتبديل)");
+            if (compactStatusText != null) compactStatusText.setText("NovaTV X11  •  " + RES_LIST[resIdx]);
+        });
+        LinearLayout.LayoutParams resLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        resLp.bottomMargin = dp(10);
+        box.addView(bRes, resLp);
+
+        // Air Mouse Toggle
+        LinearLayout airRow = new LinearLayout(activity);
+        airRow.setOrientation(LinearLayout.HORIZONTAL);
+        airRow.setGravity(Gravity.CENTER_VERTICAL);
+        airRow.setBackground(roundRect("#111827", "#1E293B", 10, 1));
+        airRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        arLp.bottomMargin = dp(8);
+        box.addView(airRow, arLp);
+
+        ImageView airIc = makeIconView(R.drawable.novatv_ic_air_mouse, "#38BDF8", 20);
+        LinearLayout.LayoutParams aicLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        aicLp.setMarginEnd(dp(8));
+        airRow.addView(airIc, aicLp);
+
+        TextView airLbl = new TextView(activity);
+        airLbl.setText(useGyro ? "الماوس الهوائي (جيروسكوب)" : "الماوس بالميلان (حساس التسارع)");
+        airLbl.setTextColor(Color.parseColor("#E2E8F0"));
+        airLbl.setTextSize(13);
+        airRow.addView(airLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch airSw = new Switch(activity);
+        airSw.setChecked(airMouseEnabled);
+        airSw.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (isChecked && activeMotionSensor == null) {
+                btn.setChecked(false);
+                Toast.makeText(activity, "حساس الحركة غير متوفر", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            airMouseEnabled = isChecked;
+            tiltCalibrated = false;
+            prefs.edit().putBoolean("air_mouse", airMouseEnabled).apply();
+            if (airBadge != null) airBadge.setVisibility(airMouseEnabled ? View.VISIBLE : View.GONE);
+            updateAirMouseListener();
+        });
+        airRow.addView(airSw);
+
+        // Smart Scroll Toggle
+        LinearLayout arrRow = new LinearLayout(activity);
+        arrRow.setOrientation(LinearLayout.HORIZONTAL);
+        arrRow.setGravity(Gravity.CENTER_VERTICAL);
+        arrRow.setBackground(roundRect("#111827", "#1E293B", 10, 1));
+        arrRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams arrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        arrLp.bottomMargin = dp(10);
+        box.addView(arrRow, arrLp);
+
+        TextView arrLbl = new TextView(activity);
+        arrLbl.setText("الأسهم السفلية: تمرير ذكي مكان الماوس");
+        arrLbl.setTextColor(Color.parseColor("#E2E8F0"));
+        arrLbl.setTextSize(13);
+        arrRow.addView(arrLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch arrSw = new Switch(activity);
+        arrSw.setChecked(arrowsScrollMode);
+        arrSw.setOnCheckedChangeListener((btn, isChecked) -> {
+            arrowsScrollMode = isChecked;
+            prefs.edit().putBoolean("arrows_scroll", arrowsScrollMode).apply();
+        });
+        arrRow.addView(arrSw);
+
+        // Mouse Speed SeekBar
+        final TextView spdLbl = new TextView(activity);
+        spdLbl.setTextColor(Color.parseColor("#CBD5E1"));
+        spdLbl.setTextSize(12);
+        spdLbl.setText("سرعة حركة الماوس: " + String.format("%.1fx", mouseSpeed));
+        box.addView(spdLbl);
+
+        SeekBar spdBar = new SeekBar(activity);
+        spdBar.setMax(20);
+        spdBar.setProgress(Math.max(0, Math.min(20, Math.round((mouseSpeed - 1.0f) * 10f))));
+        spdBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                mouseSpeed = 1.0f + (progress * 0.1f);
+                spdLbl.setText("سرعة حركة الماوس: " + String.format("%.1fx", mouseSpeed));
+                prefs.edit().putFloat("mouse_speed", mouseSpeed).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sbLp.bottomMargin = dp(8);
+        box.addView(spdBar, sbLp);
+
+        AlertDialog dlg = new AlertDialog.Builder(activity)
+                .setView(box)
+                .setNegativeButton("إغلاق", null)
+                .create();
+        holder[0] = dlg;
+        dlg.show();
+    }
+
+    private void updateTemperatureBadge() {
+        if (tempText == null) return;
+        try {
+            Intent bat = activity.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat != null) {
+                int tenths = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                if (tenths > 0) {
+                    float c = tenths / 10f;
+                    tempText.setText(String.format("%.0f°C", c));
+                    if (c >= 42f) tempText.setTextColor(Color.parseColor("#F87171"));
+                    else if (c >= 38f) tempText.setTextColor(Color.parseColor("#FBBF24"));
+                    else tempText.setTextColor(Color.parseColor("#34D399"));
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void updateAirMouseListener() {
+        if (sensorManager == null) return;
+        sensorManager.unregisterListener(this);
+        if (isAttachedToTv() && airMouseEnabled && activeMotionSensor != null) {
+            tiltCalibrated = false;
+            sensorManager.registerListener(this, activeMotionSensor, SensorManager.SENSOR_DELAY_GAME);
+        }
+    }
+
+    @Override public void onSensorChanged(SensorEvent event) {
+        if (!isAttachedToTv() || !airMouseEnabled) return;
+        if (useGyro && event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            float pitch = event.values[0], yaw = event.values[2];
+            if (Math.abs(yaw) < 0.035f) yaw = 0f;
+            if (Math.abs(pitch) < 0.035f) pitch = 0f;
+            if (yaw == 0f && pitch == 0f) return;
+            float gain = 14f * (mouseSpeed / 1.9f);
+            moveMouseRelative(-yaw * gain, -pitch * gain);
+        } else if (!useGyro && event.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+            float ax = event.values[0], ay = event.values[1];
+            if (!tiltCalibrated) {
+                baseAx = smoothAx = ax; baseAy = smoothAy = ay;
+                tiltCalibrated = true;
+                return;
+            }
+            smoothAx += 0.25f * (ax - smoothAx);
+            smoothAy += 0.25f * (ay - smoothAy);
+            float tiltX = -(smoothAx - baseAx), tiltY = -(smoothAy - baseAy);
+            float dead = 0.65f, dx = 0f, dy = 0f;
+            if (Math.abs(tiltX) > dead) dx = Math.signum(tiltX) * Math.min(26f, (Math.abs(tiltX) - dead) * 4.5f * (mouseSpeed / 1.9f));
+            if (Math.abs(tiltY) > dead) dy = Math.signum(tiltY) * Math.min(26f, (Math.abs(tiltY) - dead) * 4.5f * (mouseSpeed / 1.9f));
+            if (dx != 0f || dy != 0f) moveMouseRelative(dx, dy);
+        }
+    }
+
+    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+    // Pure Double-Tap-and-Drag Trackpad (exact NovaTV feel!)
+    private class NovaTouchpadView extends FrameLayout {
+        private float lastX, lastY, downX, downY;
+        private long downTime, lastTapTime = 0;
+        private float lastTapX = 0, lastTapY = 0;
+        private boolean moved, twoFinger = false, maybeTapDrag = false, touchDragging = false;
+        private float scrollAccum = 0f;
+
+        NovaTouchpadView(Context ctx) {
+            super(ctx);
+            setBackground(roundRect("#0F172A", "#1E293B", 18, 2));
+            TextView hint = new TextView(ctx);
+            hint.setText("لوحة اللمس (Trackpad)\n• إصبع واحد: تحريك / نقرة يسار\n• نقرتان متتاليتان مع سحب: نقل وتكبير النوافذ\n• إصبعان: تمرير (Scroll) / نقرة يمين");
+            hint.setTextColor(Color.parseColor("#334155"));
+            hint.setTextSize(13);
+            hint.setGravity(Gravity.CENTER);
+            addView(hint, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+
+        private void startDrag() {
+            touchDragging = true;
+            moved = true;
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            if (!dimMode) setBackground(roundRect("#0F172A", "#38BDF8", 18, 3));
+            setLeftButton(true);
+        }
+
+        private void stopDrag() {
+            if (touchDragging) {
+                touchDragging = false;
+                if (!dimMode) setBackground(roundRect("#0F172A", "#1E293B", 18, 2));
+                setLeftButton(false);
+            }
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked(), count = ev.getPointerCount();
+            if (action == MotionEvent.ACTION_DOWN) {
+                lastX = downX = ev.getX(); lastY = downY = ev.getY();
+                downTime = System.currentTimeMillis();
+                moved = false; twoFinger = false; touchDragging = false; scrollAccum = 0f;
+                maybeTapDrag = (downTime - lastTapTime) < 400 && Math.hypot(downX - lastTapX, downY - lastTapY) < dp(60);
+                return true;
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN && count == 2) {
+                stopDrag(); maybeTapDrag = false; twoFinger = true;
+                lastY = (ev.getY(0) + ev.getY(1)) / 2f;
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (twoFinger && count >= 2) {
+                    float ny = (ev.getY(0) + ev.getY(1)) / 2f;
+                    scrollAccum += (ny - lastY); lastY = ny;
+                    if (Math.abs(scrollAccum) > dp(16)) {
+                        sendScroll(0f, -scrollAccum * 2.5f);
+                        scrollAccum = 0f; moved = true;
+                    }
+                } else if (!twoFinger) {
+                    float dx = (ev.getX() - lastX) * mouseSpeed;
+                    float dy = (ev.getY() - lastY) * mouseSpeed;
+                    lastX = ev.getX(); lastY = ev.getY();
+                    float threshold = maybeTapDrag ? dp(4) : dp(8);
+                    if (!moved) {
+                        if (Math.hypot(ev.getX() - downX, ev.getY() - downY) > threshold) {
+                            moved = true;
+                            if (maybeTapDrag) startDrag();
+                        } else if (maybeTapDrag) {
+                            return true;
+                        }
+                    }
+                    moveMouseRelative(dx, dy);
+                }
+                return true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (touchDragging) {
+                    stopDrag(); lastTapTime = 0;
+                } else {
+                    long dt = System.currentTimeMillis() - downTime;
+                    if (!moved && dt < 280) {
+                        if (twoFinger) { clickRight(); lastTapTime = 0; }
+                        else { clickLeft(); lastTapTime = System.currentTimeMillis(); lastTapX = downX; lastTapY = downY; }
+                    }
+                }
+                maybeTapDrag = false; twoFinger = false;
+                return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+    }
+
+    private ImageView makeIconView(int resId, String tintHex, int sizeDp) {
+        ImageView iv = new ImageView(activity);
+        Drawable d = activity.getDrawable(resId);
+        if (d != null) {
+            d = d.mutate();
+            d.setColorFilter(Color.parseColor(tintHex), PorterDuff.Mode.SRC_IN);
+            iv.setImageDrawable(d);
+        }
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+        return iv;
+    }
+
+    private View makeTopIconBtn(int resId, String tintHex, String bgHex) {
+        FrameLayout box = new FrameLayout(activity);
+        box.setBackground(roundRect(bgHex, "#334155", 10, 1));
+        ImageView iv = makeIconView(resId, tintHex, 20);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        lp.gravity = Gravity.CENTER;
+        box.addView(iv, lp);
+        return box;
+    }
+
+    private Button makeKeycapBtn(String keyLabel, String textColorHex, View.OnClickListener click) {
+        Button b = new Button(activity);
+        b.setText(keyLabel); b.setAllCaps(false);
+        b.setTextColor(Color.parseColor(textColorHex));
+        b.setTextSize(12); b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        b.setBackground(roundRect("#111827", "#334155", 10, 1));
+        b.setPadding(dp(2), dp(2), dp(2), dp(2));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private View makeSmartDirectionBtn(int resId, float dx, float dy, int keyScan) {
+        final FrameLayout box = new FrameLayout(activity);
+        box.setBackground(roundRect("#111827", "#1E293B", 14, 1));
+        ImageView iv = makeIconView(resId, "#F8FAFC", 28);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(28), dp(28));
+        lp.gravity = Gravity.CENTER;
+        box.addView(iv, lp);
+
+        final Runnable fireOnce = () -> {
+            if (arrowsScrollMode) sendScroll(dx * 65f, dy * 65f);
+            else sendKeyTap(keyScan);
+        };
+        final Runnable repeatTask = new Runnable() {
             @Override public void run() {
-                if (!repeating) return;
-                r.run();
+                fireOnce.run();
                 handler.postDelayed(this, 85);
             }
         };
-        handler.postDelayed(repeatTask, 320);
+        box.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                box.setBackground(roundRect("#2563EB", "#60A5FA", 14, 1));
+                fireOnce.run();
+                handler.removeCallbacks(repeatTask);
+                handler.postDelayed(repeatTask, 240);
+                return true;
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                box.setBackground(roundRect("#111827", "#1E293B", 14, 1));
+                handler.removeCallbacks(repeatTask);
+                return true;
+            }
+            return false;
+        });
+        return box;
     }
 
-    private void stopRepeat() {
-        repeating = false;
-        if (repeatTask != null) {
-            handler.removeCallbacks(repeatTask);
-            repeatTask = null;
-        }
+    private Button makeTextBtn(String text, String bgHex, String fgHex) {
+        Button b = new Button(activity);
+        b.setText(text); b.setAllCaps(false);
+        b.setTextColor(Color.parseColor(fgHex));
+        b.setTextSize(12); b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(roundRect(bgHex, "#334155", 10, 1));
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
+        return b;
     }
+
+    private LinearLayout.LayoutParams weightLp(float w, int marginEndDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, w);
+        lp.setMarginEnd(dp(marginEndDp));
+        return lp;
+    }
+
+    private GradientDrawable roundRect(String fill, String stroke, int radiusDp, int strokeDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(Color.parseColor(fill));
+        g.setCornerRadius(dp(radiusDp));
+        g.setStroke(dp(strokeDp), Color.parseColor(stroke));
+        return g;
+    }
+
+    private GradientDrawable circleShape(String fill) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(Color.parseColor(fill));
+        return g;
+    }
+
+    private int dp(int v) { return Math.round(v * activity.getResources().getDisplayMetrics().density); }
 }
