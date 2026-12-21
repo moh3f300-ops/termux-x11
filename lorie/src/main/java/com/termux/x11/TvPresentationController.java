@@ -106,6 +106,7 @@ public class TvPresentationController {
     private void attachToTv(Display tvDisplay) {
         detachFromTv(false);
         try {
+            lorieView.setKeepNativeOnDetach(true);
             ViewGroup parent = (ViewGroup) lorieView.getParent();
             if (parent != null) parent.removeView(lorieView);
 
@@ -122,6 +123,7 @@ public class TvPresentationController {
     private void detachFromTv(boolean showReturnToTvButton) {
         if (tvPresentation != null) {
             try {
+                lorieView.setKeepNativeOnDetach(true);
                 tvPresentation.detachLorieView();
                 if (tvPresentation.isShowing()) tvPresentation.dismiss();
             } catch (Throwable ignored) { }
@@ -131,6 +133,7 @@ public class TvPresentationController {
 
         ViewGroup parent = (ViewGroup) lorieView.getParent();
         if (parent != originalParent) {
+            lorieView.setKeepNativeOnDetach(true);
             if (parent != null) parent.removeView(lorieView);
             originalParent.addView(lorieView, 0, originalParams != null
                     ? originalParams

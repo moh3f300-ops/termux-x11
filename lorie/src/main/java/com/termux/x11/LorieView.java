@@ -403,18 +403,31 @@ public class LorieView extends FrameLayout implements InputStub {
         });
     }
 
+    private boolean keepNativeOnDetach = false;
+
+    public void setKeepNativeOnDetach(boolean keep) {
+        this.keepNativeOnDetach = keep;
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        keepNativeOnDetach = false;
+        if (mNativeContext == 0) {
+            mNativeContext = nativeInit();
+        }
         Choreographer.getInstance().postFrameCallback(cursorPlacer);
+        postDelayed(this::sendSurface, 150);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         Choreographer.getInstance().removeFrameCallback(cursorPlacer);
-        nativeDestroy(mNativeContext);
-        mNativeContext = 0;
+        if (!keepNativeOnDetach && mNativeContext != 0) {
+            nativeDestroy(mNativeContext);
+            mNativeContext = 0;
+        }
     }
 
     public void setCallback(Callback callback) {
