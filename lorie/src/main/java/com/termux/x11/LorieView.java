@@ -461,6 +461,26 @@ public class LorieView extends FrameLayout implements InputStub {
         cursorView.setTranslationY(Math.round(inputViewport.top + (cursorState[1] - cursorState[3] - inputSourceTop) * scaleY));
     }
 
+    public void prepareForPresentation() {
+        cursorView.setZOrderMediaOverlay(false);
+        cursorView.setZOrderOnTop(true);
+    }
+
+    public void restoreForPhone() {
+        cursorView.setZOrderOnTop(false);
+        cursorView.setZOrderMediaOverlay(true);
+    }
+
+    public void refreshCursorSurface() {
+        Surface s = cursorView.getHolder().getSurface();
+        if (s != null && s.isValid()) {
+            activity.cursorWindowChanged(s);
+        }
+        Choreographer.getInstance().removeFrameCallback(cursorPlacer);
+        Choreographer.getInstance().postFrameCallback(cursorPlacer);
+        placeCursor();
+    }
+
     public void triggerCallback() {
         requestFocus();
         updateViewport();
