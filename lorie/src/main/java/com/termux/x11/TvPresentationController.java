@@ -114,6 +114,7 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
     private String latestTvStatus = "جاري البحث عن AnyCast...";
 
     private Button edgeGrabBtn;
+    private NovaTouchpadView mainTouchpad;
     private boolean edgeLocked = false;
     private boolean edgeGraceActive = false;
     private final int[] edgeCursorMetrics = new int[6];
@@ -663,7 +664,7 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
         tpLp.bottomMargin = dp(8);
         root.addView(trackpadWrapper, tpLp);
 
-        NovaTouchpadView mainTouchpad = new NovaTouchpadView(activity);
+        mainTouchpad = new NovaTouchpadView(activity);
         trackpadWrapper.addView(mainTouchpad, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
