@@ -139,6 +139,9 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
             View v = activity.findViewById(id);
             if (v != null) v.setVisibility(View.GONE);
         }
+        if (phonePadOverlay != null) {
+            phonePadOverlay.bringToFront();
+        }
     }
 
     @Override public void onDisplayAdded(int displayId) { checkDisplays(); }
@@ -195,7 +198,7 @@ public class TvPresentationController implements DisplayManager.DisplayListener 
             handler.postDelayed(() -> {
                 hideTermuxUi();
                 lorieView.refreshCursorSurface();
-            }, 1000);
+            }, 1200);
             Toast.makeText(activity, "📺 متصل بالتلفاز (1920×1080): " + display.getName(), Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.e(TAG, "attachToTv failed", e);
