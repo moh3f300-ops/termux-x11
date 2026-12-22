@@ -338,6 +338,12 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
             handler.postDelayed(() -> {
                 hideTermuxUi();
                 lorieView.prepareForPresentation();
+                if (canUseOverlay() && isAttachedToTv()) {
+                    runTermuxForegroundScript("x11-auto");
+                    handler.postDelayed(() -> {
+                        if (isAttachedToTv()) turboOverlay.show();
+                    }, 550);
+                }
             }, 1200);
         } catch (Exception e) {
             Log.e(TAG, "attachToTv failed", e);
@@ -812,6 +818,25 @@ public class TvPresentationController implements DisplayManager.DisplayListener,
             Toast.makeText(activity, "تعذر فتح Termux: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
         handler.postDelayed(turboOverlay::show, 220);
+    }
+
+    private void runTermuxForegroundScript(String scriptName) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && activity.checkSelfPermission(RUN_CMD_PERM) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            Intent intent = new Intent();
+            intent.setClassName(TERMUX_PKG, RUN_CMD_SERVICE);
+            intent.setAction(RUN_CMD_ACTION);
+            intent.putExtra("com.termux.RUN_COMMAND_PATH", PREFIX_BIN + scriptName);
+            intent.putExtra("com.termux.RUN_COMMAND_WORKDIR", TERMUX_HOME);
+            intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND", false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity.startForegroundService(intent);
+            else activity.startService(intent);
+        } catch (Exception e) {
+            Log.e(TAG, "runTermuxForegroundScript failed", e);
+        }
     }
 
     private void runTermuxScript(String scriptName) {
